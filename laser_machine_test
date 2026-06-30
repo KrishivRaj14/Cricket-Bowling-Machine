@@ -1,0 +1,25 @@
+from gpiozero import Button
+import time
+
+# Beam intact = HIGH, beam broken = LOW (confirmed by testing).
+# With pull_up=True, Button.is_pressed is True when the pin is LOW,
+# i.e. is_pressed == True  means BEAM BROKEN.
+beam = Button(26, pull_up=True)
+
+# This function runs automatically the instant the beam is broken.
+def on_beam_break():
+    t = time.strftime('%H:%M:%S')
+    print(f"[{t}] BALL DETECTED - beam broken! (start camera window here)")
+    # >>> This is where you'll trigger the camera analysis window later <<<
+
+# when_pressed fires on the HIGH->LOW edge = the moment the beam breaks.
+beam.when_pressed = on_beam_break
+
+print("Armed. Break the beam (or pass a ball through) to trigger.")
+print("Ctrl+C to stop.\n")
+
+try:
+    while True:
+        time.sleep(0.1)   # main loop idles; the trigger fires on its own
+except KeyboardInterrupt:
+    print("\nStopped.")
