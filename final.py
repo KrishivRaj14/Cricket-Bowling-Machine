@@ -414,43 +414,17 @@ def listen_once_blocking(prompt_timeout=PROMPT_LISTEN_TIMEOUT,
         print(f"  Speech API error: {e}")
         return None
 
-def post_scenario_ask():
+def return_to_original_position(scenario_name):
     """
-    After a scenario over finishes: ask whether to continue from the
-    previous delivery, or reconfigure. Moves the actuators accordingly,
-    then does the POST_SCENARIO_PAUSE before returning to stance phase.
+    After a scenario over finishes: speak that it's done and just move
+    the actuators straight back to the position from before the scenario
+    started. No yes/no question - always auto-returns.
     """
     prev_length = last_delivery["length_in"]
     prev_swing = last_delivery["swing_in"]
 
-    speak("Do you want to continue from where we left off?")
-    answer = listen_once_blocking()
-
-    wants_continue = False
-    if answer:
-        a = answer.lower()
-        if "yes" in a:
-            wants_continue = True
-        elif "no" in a:
-            wants_continue = False
-
-    if wants_continue:
-        print("  [scenario] continuing from previous delivery.")
-        move_both(prev_length, prev_swing)
-    else:
-        speak("Please state the new configuration")
-        new_cmd = listen_once_blocking(prompt_timeout=RECONFIG_LISTEN_TIMEOUT,
-                                       phrase_time_limit=RECONFIG_LISTEN_PHRASE_LIMIT)
-        if new_cmd:
-            ok = parse_and_bowl(new_cmd)
-            if not ok:
-                print("  [scenario] could not understand new configuration, "
-                      "staying at previous delivery.")
-                move_both(prev_length, prev_swing)
-        else:
-            print("  [scenario] no configuration heard, staying at previous "
-                  "delivery.")
-            move_both(prev_length, prev_swing)
+    speak(f"{scenario_name} done. Returning to original position.")
+    move_both(prev_length, prev_swing)
     # (pause happens once, uniformly, wherever this whole command finishes)
 
 def wait_for_beam_break():
@@ -490,7 +464,7 @@ def bowl_over(scenario_name, probs, max_swing_level, no_swing_chance):
     last_delivery["length_in"] = prev_length
     last_delivery["swing_in"] = prev_swing
 
-    post_scenario_ask()
+    return_to_original_position(scenario_name)
 
 def handle_scenario(t):
     if "powerplay" in t or "power play" in t:
@@ -722,7 +696,7 @@ def main():
                 print(f"[PAUSE] stance checks paused {PAUSE_AFTER_BALL:.0f}s\n")
                 pause_end = time.time() + PAUSE_AFTER_BALL
                 command_during_pause = False
-                already_paused = False
+                was_scenario = False
                 while time.time() < pause_end:
                     ball_event["broken"] = False
 
@@ -736,22 +710,30 @@ def main():
                             return   # triggers the try/finally cleanup below
 
                         was_scenario = handle_scenario(t)
-                        if was_scenario:
-                            cmd_ok = True
-                        else:
-                            cmd_ok = parse_and_bowl(text)
+                        cmd_ok = was_scenario or parse_and_bowl(text)
 
                         if cmd_ok:
                             command_during_pause = True
-                            already_paused = was_scenario  # bowl_over already
-                                                            # did its own pause
                             break
                         else:
                             print("  [voice] command not understood - ignoring.\n")
 
                     cap.read()
 
-                if command_during_pause and not already_paused:
+                if command_during_pause and was_scenario:
+                    # Scenario just returned to original position -> go back
+                    # to a fully idle state, exactly like program startup,
+                    # and wait for a genuine beam break to resume anything.
+                    started = False
+                    tilt_history.clear()
+                    sideon_history.clear()
+                    tilt_verdict_locked = False
+                    sideon_verdict_locked = False
+                    print("[IDLE] waiting for a real ball (beam break) to "
+                          "resume, same as program start.\n")
+                    continue
+
+                if command_during_pause:
                     post_voice_command_pause(POST_VOICE_COMMAND_PAUSE)
 
                 tilt_history.clear()
@@ -796,12 +778,22 @@ def main():
                     print("  [voice] command not understood - ignoring.\n")
                     continue
 
-                # Command + servo movement finished -> pause, then
-                # reset stance phase fresh. Scenarios already did their own
-                # POST_SCENARIO_PAUSE inside post_scenario_ask(), so skip
-                # the generic pause in that case.
-                if not handled_scenario:
-                    post_voice_command_pause(POST_VOICE_COMMAND_PAUSE)
+                if handled_scenario:
+                    # Scenario just returned to original position -> go back
+                    # to a fully idle state, exactly like program startup,
+                    # and wait for a genuine beam break to resume anything.
+                    started = False
+                    tilt_history.clear()
+                    sideon_history.clear()
+                    tilt_verdict_locked = False
+                    sideon_verdict_locked = False
+                    print("[IDLE] waiting for a real ball (beam break) to "
+                          "resume, same as program start.\n")
+                    continue
+
+                # Single-ball command + servo movement finished -> pause,
+                # then reset stance phase fresh.
+                post_voice_command_pause(POST_VOICE_COMMAND_PAUSE)
 
                 started = True   # a voice-configured delivery also starts
                                   # stance monitoring, same as a real ball
