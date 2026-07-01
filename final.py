@@ -77,7 +77,9 @@ SPEECH_LANG      = "en-EN"
 
 # ---- Scenario simulation settings ----
 BALLS_PER_OVER = 6
-DELAY_BETWEEN_BALLS = 0
+DELAY_BETWEEN_BALLS = 0   # NOTE: no longer used for pacing - scenario balls
+                           # now advance when the break-beam detects each
+                           # ball was actually bowled, not on a fixed delay
 
 POWERPLAY_PROBS = {"full": 0.44, "good": 0.44, "short": 0.06, "bouncer": 0.06}
 MIDDLE_PROBS    = {"good": 0.55, "short": 0.25, "full": 0.10, "bouncer": 0.10}
@@ -445,6 +447,20 @@ def post_scenario_ask():
     # Either way, servos are now done moving -> pause before stance phase
     post_voice_command_pause(POST_SCENARIO_PAUSE)
 
+def wait_for_beam_break():
+    """
+    Block here until the break-beam actually fires (a real ball passes
+    through). Used during scenarios so each delivery only advances to
+    the next once the previous ball has genuinely been bowled.
+    """
+    ball_event["broken"] = False   # clear any stale trigger before waiting
+    while True:
+        if ball_event["broken"]:
+            ball_event["broken"] = False
+            return
+        cap.read()   # keep camera buffer fresh while waiting
+        time.sleep(PAUSE_POLL_INTERVAL)
+
 def bowl_over(scenario_name, probs, max_swing_level, no_swing_chance):
     prev_length = last_delivery["length_in"]
     prev_swing = last_delivery["swing_in"]
@@ -457,8 +473,10 @@ def bowl_over(scenario_name, probs, max_swing_level, no_swing_chance):
         print(f"\nBall {ball}: {length_type} ball, {swing_desc}")
         bowl_delivery(base_length, swing_target)
         stats["balls_played"] += 1
-        if DELAY_BETWEEN_BALLS > 0 and ball < BALLS_PER_OVER:
-            time.sleep(DELAY_BETWEEN_BALLS)
+
+        print(f"  Waiting for ball {ball} to be bowled (beam break)...")
+        wait_for_beam_break()
+        print(f"  Ball {ball} detected - moving on.")
     print("=== Over complete ===\n")
 
     # Restore "where we left off" reference to the position BEFORE this
