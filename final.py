@@ -103,7 +103,11 @@ WINDOW            = 8
 TILT_COUNT_NEEDED = 6
 GOOD_TILT_LIMIT   = 8.0
 PAUSE_AFTER_BALL  = 5.0    # seconds of silence AFTER spoken feedback finishes,
-                            # before stance monitoring resumes
+                            # before stance monitoring resumes (real ball only)
+
+POST_VOICE_COMMAND_PAUSE = 3.0   # seconds of silence after ANY voice command
+                                  # finishes moving the actuators, before
+                                  # stance monitoring resumes
 
 SIDEON_RATIO_LIMIT  = 0.35
 SIDEON_COUNT_NEEDED = 6
@@ -516,6 +520,19 @@ def sideon_from_kpts(kpts, confs):
 # =====================================================================
 #  MAIN LOOP
 # =====================================================================
+def post_voice_command_pause(seconds):
+    """
+    Wait quietly for `seconds` after a voice command finished moving the
+    actuators, then stance monitoring can resume fresh. Keeps the camera
+    buffer drained and swallows any beam re-triggers during the wait.
+    """
+    print(f"[PAUSE] {seconds:.0f}s pause after voice command...\n")
+    end = time.time() + seconds
+    while time.time() < end:
+        cap.read()
+        ball_event["broken"] = False
+        time.sleep(0.02)
+
 def main():
     tilt_history = deque(maxlen=WINDOW)
     sideon_history = deque(maxlen=WINDOW)
@@ -539,20 +556,52 @@ def main():
 
                 run_shot_analysis()   # speaks feedback; blocks until done
 
-                # 5s of silence AFTER the spoken feedback has finished playing
+                # 5s of silence AFTER the spoken feedback has finished playing.
+                # Voice commands are ALSO listened for during this pause.
                 print(f"[PAUSE] stance checks paused {PAUSE_AFTER_BALL:.0f}s\n")
                 pause_end = time.time() + PAUSE_AFTER_BALL
+                command_during_pause = False
                 while time.time() < pause_end:
-                    cap.read()
                     ball_event["broken"] = False
-                    time.sleep(0.02)
+
+                    text = listen_for_command_nonblocking()
+                    if text:
+                        t = text.lower()
+
+                        if END_SESSION_PHRASE in t:
+                            print("[SESSION] end phrase heard - giving summary.\n")
+                            speak_session_stats()
+                            return   # triggers the try/finally cleanup below
+
+                        handled_scenario = handle_scenario(t)
+                        if handled_scenario:
+                            cmd_ok = True
+                        else:
+                            cmd_ok = parse_and_bowl(text)
+
+                        if cmd_ok:
+                            command_during_pause = True
+                            break   # command handled -> stop waiting out the
+                                    # original 5s, we'll do the 3s post-command
+                                    # pause instead right after this loop
+                        else:
+                            print("  [voice] command not understood - ignoring.\n")
+
+                    cap.read()
+
+                if command_during_pause:
+                    post_voice_command_pause(POST_VOICE_COMMAND_PAUSE)
 
                 tilt_history.clear()
                 sideon_history.clear()
                 tilt_verdict_locked = False
                 sideon_verdict_locked = False
                 last_check = time.time()
-                print("[RESUME] stance monitoring again\n")
+                if command_during_pause:
+                    print("[RESTART] stance phase reset after voice command "
+                          "(heard during pause)\n")
+                else:
+                    print("[RESUME] stance monitoring again\n")
                 continue
 
             # ---- Nothing runs until the first ball has been bowled ----
@@ -585,7 +634,10 @@ def main():
                     print("  [voice] command not understood - ignoring.\n")
                     continue
 
-                # Command + servo movement finished -> reset stance phase fresh
+                # Command + servo movement finished -> 3s pause, then
+                # reset stance phase fresh
+                post_voice_command_pause(POST_VOICE_COMMAND_PAUSE)
+
                 tilt_history.clear()
                 sideon_history.clear()
                 tilt_verdict_locked = False
