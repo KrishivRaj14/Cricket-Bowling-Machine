@@ -270,6 +270,7 @@ swing_act  = Actuator(1, IN3, IN4, ENB, SWING_ADC_MIN, SWING_ADC_MAX)
 
 LENGTH_PRESETS = {
     "short":    LEN_SHORT_BALL,
+    "sharkboy": LEN_SHORT_BALL,   # Google mishears "short ball" as "sharkboy"
     "bouncer":  LEN_BOUNCER,
     "good":     LEN_GOOD_LENGTH,
     "woodland": LEN_GOOD_LENGTH,
@@ -350,9 +351,16 @@ def parse_and_bowl(text):
     swing_target = SWING_CENTER
     swing_desc = "no swing"
     direction = None
+    padded_t = f" {t} "   # so we can match standalone words safely
     if "inswing" in t or "in swing" in t:
         direction = "inswing"
     elif "outswing" in t or "out swing" in t:
+        direction = "outswing"
+    elif " in " in padded_t:
+        # Google sometimes mishears "inswing" as just "in"
+        direction = "inswing"
+    elif " out " in padded_t:
+        # Google sometimes mishears "outswing" as just "out"
         direction = "outswing"
     if direction:
         level = None
@@ -443,9 +451,7 @@ def post_scenario_ask():
             print("  [scenario] no configuration heard, staying at previous "
                   "delivery.")
             move_both(prev_length, prev_swing)
-
-    # Either way, servos are now done moving -> pause before stance phase
-    post_voice_command_pause(POST_SCENARIO_PAUSE)
+    # (pause happens once, uniformly, wherever this whole command finishes)
 
 def wait_for_beam_break():
     """
