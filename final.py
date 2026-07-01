@@ -36,6 +36,9 @@ def speak(message):
             subprocess.run(["espeak", message], check=False)
     except FileNotFoundError:
         print("  [!] espeak not found - install with: sudo apt install espeak")
+    # Let the audio hardware release from speaker->mic before anything
+    # tries to open the microphone again right after this.
+    time.sleep(MIC_SETTLE_DELAY)
 
 # =====================================================================
 #  BOWLING MACHINE SETTINGS  (from voice_bowling_control.py)
@@ -158,6 +161,10 @@ PAUSE_POLL_INTERVAL = 0.02   # seconds between camera/beam checks while paused
 # ---- Voice listening timing ----
 QUICK_LISTEN_TIMEOUT = 0.3        # short listen used every stance-loop pass
 QUICK_LISTEN_PHRASE_LIMIT = 4      # max seconds of speech it will capture
+
+MIC_SETTLE_DELAY = 0.6   # seconds to wait after speak() before opening the
+                          # mic again (Pi audio HW needs a moment to release
+                          # between speaker output and mic input)
 
 PROMPT_LISTEN_TIMEOUT = 6          # for "continue?" yes/no question
 PROMPT_LISTEN_PHRASE_LIMIT = 5
@@ -491,6 +498,11 @@ def listen_for_command_nonblocking():
                                    phrase_time_limit=QUICK_LISTEN_PHRASE_LIMIT)
     except sr.WaitTimeoutError:
         return None
+    except Exception as e:
+        # Mic open can fail right after the speaker was used (Pi audio HW
+        # contention). Don't crash - just skip this attempt.
+        print(f"  [mic] listen error, skipping: {e}")
+        return None
     try:
         text = rec.recognize_google(audio, language=SPEECH_LANG)
         print(f"You said: {text}")
@@ -766,6 +778,9 @@ def main():
                 # the generic pause in that case.
                 if not handled_scenario:
                     post_voice_command_pause(POST_VOICE_COMMAND_PAUSE)
+
+                started = True   # a voice-configured delivery also starts
+                                  # stance monitoring, same as a real ball
 
                 tilt_history.clear()
                 sideon_history.clear()
