@@ -63,6 +63,7 @@ LENGTH_ADC_MAX = 493
 SWING_ADC_MIN  = 54
 SWING_ADC_MAX  = 493
 STROKE_INCHES  = 12.0
+STROKE_MIN_INCHES = 0.0   # lower clamp bound for actuator travel
 
 ACT_TOLERANCE  = 2
 ACT_TIMEOUT    = 60
@@ -109,6 +110,10 @@ POST_VOICE_COMMAND_PAUSE = 3.0   # seconds of silence after ANY voice command
                                   # finishes moving the actuators, before
                                   # stance monitoring resumes
 
+POST_SCENARIO_PAUSE = 5.0   # seconds of silence after the post-scenario
+                             # continue/reconfigure servo move finishes,
+                             # before stance monitoring resumes
+
 SIDEON_RATIO_LIMIT  = 0.35
 SIDEON_COUNT_NEEDED = 6
 
@@ -125,20 +130,58 @@ TRACK_KP = [0, 5, 6, 9, 10, 11, 12]
 L_SHOULDER, R_SHOULDER = 5, 6
 L_HIP, R_HIP = 11, 12
 
+# ---- GPIO pins (hardware wiring) ----
+PIN_LENGTH_IN1 = 17
+PIN_LENGTH_IN2 = 27
+PIN_LENGTH_ENA = 22
+PIN_SWING_IN3  = 5
+PIN_SWING_IN4  = 6
+PIN_SWING_ENB  = 13
+PWM_FREQUENCY  = 1000   # Hz, for both ENA/ENB
+
+# ---- SPI (MCP3008) ----
+SPI_BUS  = 0
+SPI_DEVICE = 0
+SPI_MAX_SPEED_HZ = 1350000
+
+# ---- Camera resolution ----
+CAMERA_WIDTH  = 1280
+CAMERA_HEIGHT = 720
+CAMERA_BUFFERSIZE = 1
+
+# ---- Actuator move-loop poll rate ----
+ACTUATOR_POLL_INTERVAL = 0.05   # seconds between position checks in move_both
+
+# ---- Pause-loop poll rate (during 5s/3s/5s pauses) ----
+PAUSE_POLL_INTERVAL = 0.02   # seconds between camera/beam checks while paused
+
+# ---- Voice listening timing ----
+QUICK_LISTEN_TIMEOUT = 0.3        # short listen used every stance-loop pass
+QUICK_LISTEN_PHRASE_LIMIT = 4      # max seconds of speech it will capture
+
+PROMPT_LISTEN_TIMEOUT = 6          # for "continue?" yes/no question
+PROMPT_LISTEN_PHRASE_LIMIT = 5
+
+RECONFIG_LISTEN_TIMEOUT = 8        # for "state new configuration" prompt
+RECONFIG_LISTEN_PHRASE_LIMIT = 6
+
+# ---- Swing levels recognized in speech ----
+SWING_LEVELS = (1, 2, 3)
+
 # =====================================================================
 #  HARDWARE SETUP
 # =====================================================================
-IN1 = OutputDevice(17)       # length channel
-IN2 = OutputDevice(27)
-ENA = PWMOutputDevice(22, frequency=1000)
+IN1 = OutputDevice(PIN_LENGTH_IN1)       # length channel
+IN2 = OutputDevice(PIN_LENGTH_IN2)
+ENA = PWMOutputDevice(PIN_LENGTH_ENA, frequency=PWM_FREQUENCY)
 
-IN3 = OutputDevice(5)        # swing channel
-IN4 = OutputDevice(6)
-ENB = PWMOutputDevice(13, frequency=1000)
+IN3 = OutputDevice(PIN_SWING_IN3)        # swing channel
+IN4 = OutputDevice(PIN_SWING_IN4)
+ENB = PWMOutputDevice(PIN_SWING_ENB, frequency=PWM_FREQUENCY)
 
 spi = spidev.SpiDev()
-spi.open(0, 0)
-spi.max_speed_hz = 1350000
+spi.open(SPI_BUS, SPI_DEVICE)
+spi.max_speed_hz = SPI_MAX_SPEED_HZ
 
 rec = sr.Recognizer()
 rec.energy_threshold = ENERGY_THRESHOLD
@@ -148,10 +191,10 @@ model = YOLO(MODEL_PATH)
 
 cap = cv2.VideoCapture(CAMERA_INDEX)
 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
 try:
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, CAMERA_BUFFERSIZE)
 except Exception:
     pass
 if not cap.isOpened():
@@ -193,7 +236,7 @@ def read_adc(channel):
     return ((r[1] & 3) << 8) + r[2]
 
 def inches_to_adc(inches, adc_min, adc_max):
-    inches = max(0, min(STROKE_INCHES, inches))
+    inches = max(STROKE_MIN_INCHES, min(STROKE_INCHES, inches))
     ratio = inches / STROKE_INCHES
     return int(adc_min + ratio * (adc_max - adc_min))
 
@@ -239,7 +282,13 @@ LENGTH_TYPE_INCHES = {
     "bouncer": LEN_BOUNCER,
 }
 
+# Tracks the most recent delivery target (for "continue where we left off")
+last_delivery = {"length_in": LEN_GOOD_LENGTH, "swing_in": SWING_CENTER}
+
 def move_both(length_target_in, swing_target_in):
+    last_delivery["length_in"] = length_target_in
+    last_delivery["swing_in"] = swing_target_in
+
     len_tgt = inches_to_adc(length_target_in, length_act.adc_min, length_act.adc_max)
     swg_tgt = inches_to_adc(swing_target_in,  swing_act.adc_min,  swing_act.adc_max)
     start = time.time()
@@ -267,7 +316,7 @@ def move_both(length_target_in, swing_target_in):
             length_act.stop(); swing_act.stop()
             print("  [!] timeout")
             return
-        time.sleep(0.05)
+        time.sleep(ACTUATOR_POLL_INTERVAL)
 
 def bowl_delivery(base_length, swing_target, label=""):
     dist_from_center = abs(swing_target - SWING_CENTER)
@@ -298,7 +347,7 @@ def parse_and_bowl(text):
         direction = "outswing"
     if direction:
         level = None
-        for n in (1, 2, 3):
+        for n in SWING_LEVELS:
             if str(n) in t:
                 level = n
                 break
@@ -324,7 +373,75 @@ def pick_swing(max_level, no_swing_chance):
     level = random.randint(1, max_level)
     return SWING_PRESETS[(direction, level)], f"{direction} {level}"
 
+def listen_once_blocking(prompt_timeout=PROMPT_LISTEN_TIMEOUT,
+                         phrase_time_limit=PROMPT_LISTEN_PHRASE_LIMIT):
+    """
+    A simple blocking listen used for the post-scenario yes/no and
+    reconfigure prompts (unlike listen_for_command_nonblocking, this
+    waits properly for a real answer since we just asked a question).
+    """
+    try:
+        with suppress_stderr():
+            with sr.Microphone() as source:
+                audio = rec.listen(source, timeout=prompt_timeout,
+                                   phrase_time_limit=phrase_time_limit)
+    except sr.WaitTimeoutError:
+        return None
+    try:
+        text = rec.recognize_google(audio, language=SPEECH_LANG)
+        print(f"You said: {text}")
+        return text
+    except sr.UnknownValueError:
+        return None
+    except sr.RequestError as e:
+        print(f"  Speech API error: {e}")
+        return None
+
+def post_scenario_ask():
+    """
+    After a scenario over finishes: ask whether to continue from the
+    previous delivery, or reconfigure. Moves the actuators accordingly,
+    then does the POST_SCENARIO_PAUSE before returning to stance phase.
+    """
+    prev_length = last_delivery["length_in"]
+    prev_swing = last_delivery["swing_in"]
+
+    speak("Do you want to continue from where we left off?")
+    answer = listen_once_blocking()
+
+    wants_continue = False
+    if answer:
+        a = answer.lower()
+        if "yes" in a:
+            wants_continue = True
+        elif "no" in a:
+            wants_continue = False
+
+    if wants_continue:
+        print("  [scenario] continuing from previous delivery.")
+        move_both(prev_length, prev_swing)
+    else:
+        speak("Please state the new configuration")
+        new_cmd = listen_once_blocking(prompt_timeout=RECONFIG_LISTEN_TIMEOUT,
+                                       phrase_time_limit=RECONFIG_LISTEN_PHRASE_LIMIT)
+        if new_cmd:
+            ok = parse_and_bowl(new_cmd)
+            if not ok:
+                print("  [scenario] could not understand new configuration, "
+                      "staying at previous delivery.")
+                move_both(prev_length, prev_swing)
+        else:
+            print("  [scenario] no configuration heard, staying at previous "
+                  "delivery.")
+            move_both(prev_length, prev_swing)
+
+    # Either way, servos are now done moving -> pause before stance phase
+    post_voice_command_pause(POST_SCENARIO_PAUSE)
+
 def bowl_over(scenario_name, probs, max_swing_level, no_swing_chance):
+    prev_length = last_delivery["length_in"]
+    prev_swing = last_delivery["swing_in"]
+
     print(f"\n=== {scenario_name.upper()} OVER ({BALLS_PER_OVER} balls) ===")
     for ball in range(1, BALLS_PER_OVER + 1):
         length_type = pick_length_type(probs)
@@ -336,6 +453,13 @@ def bowl_over(scenario_name, probs, max_swing_level, no_swing_chance):
         if DELAY_BETWEEN_BALLS > 0 and ball < BALLS_PER_OVER:
             time.sleep(DELAY_BETWEEN_BALLS)
     print("=== Over complete ===\n")
+
+    # Restore "where we left off" reference to the position BEFORE this
+    # scenario started (not the last ball bowled within the scenario).
+    last_delivery["length_in"] = prev_length
+    last_delivery["swing_in"] = prev_swing
+
+    post_scenario_ask()
 
 def handle_scenario(t):
     if "powerplay" in t or "power play" in t:
@@ -363,7 +487,8 @@ def listen_for_command_nonblocking():
     try:
         with suppress_stderr():
             with sr.Microphone() as source:
-                audio = rec.listen(source, timeout=0.3, phrase_time_limit=4)
+                audio = rec.listen(source, timeout=QUICK_LISTEN_TIMEOUT,
+                                   phrase_time_limit=QUICK_LISTEN_PHRASE_LIMIT)
     except sr.WaitTimeoutError:
         return None
     try:
@@ -531,7 +656,7 @@ def post_voice_command_pause(seconds):
     while time.time() < end:
         cap.read()
         ball_event["broken"] = False
-        time.sleep(0.02)
+        time.sleep(PAUSE_POLL_INTERVAL)
 
 def main():
     tilt_history = deque(maxlen=WINDOW)
@@ -561,6 +686,7 @@ def main():
                 print(f"[PAUSE] stance checks paused {PAUSE_AFTER_BALL:.0f}s\n")
                 pause_end = time.time() + PAUSE_AFTER_BALL
                 command_during_pause = False
+                already_paused = False
                 while time.time() < pause_end:
                     ball_event["broken"] = False
 
@@ -573,23 +699,23 @@ def main():
                             speak_session_stats()
                             return   # triggers the try/finally cleanup below
 
-                        handled_scenario = handle_scenario(t)
-                        if handled_scenario:
+                        was_scenario = handle_scenario(t)
+                        if was_scenario:
                             cmd_ok = True
                         else:
                             cmd_ok = parse_and_bowl(text)
 
                         if cmd_ok:
                             command_during_pause = True
-                            break   # command handled -> stop waiting out the
-                                    # original 5s, we'll do the 3s post-command
-                                    # pause instead right after this loop
+                            already_paused = was_scenario  # bowl_over already
+                                                            # did its own pause
+                            break
                         else:
                             print("  [voice] command not understood - ignoring.\n")
 
                     cap.read()
 
-                if command_during_pause:
+                if command_during_pause and not already_paused:
                     post_voice_command_pause(POST_VOICE_COMMAND_PAUSE)
 
                 tilt_history.clear()
@@ -634,9 +760,12 @@ def main():
                     print("  [voice] command not understood - ignoring.\n")
                     continue
 
-                # Command + servo movement finished -> 3s pause, then
-                # reset stance phase fresh
-                post_voice_command_pause(POST_VOICE_COMMAND_PAUSE)
+                # Command + servo movement finished -> pause, then
+                # reset stance phase fresh. Scenarios already did their own
+                # POST_SCENARIO_PAUSE inside post_scenario_ask(), so skip
+                # the generic pause in that case.
+                if not handled_scenario:
+                    post_voice_command_pause(POST_VOICE_COMMAND_PAUSE)
 
                 tilt_history.clear()
                 sideon_history.clear()
