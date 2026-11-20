@@ -1,0 +1,222 @@
+# Scenario simulation (ADAPTIVE) - extracted verbatim from cricket_full_system.py
+# Needs from the full system: speak, move_both, bowl_delivery, ball_event, cap, SWING_PRESETS,
+# LENGTH_TYPE_INCHES, last_delivery, stats, PAUSE_POLL_INTERVAL, time, random.
+
+# ---- Scenario simulation settings ----
+BALLS_PER_OVER = 6
+DELAY_BETWEEN_BALLS = 0   # NOTE: no longer used for pacing - scenario balls
+                           # now advance when the break-beam detects each
+                           # ball was actually bowled, not on a fixed delay
+
+POWERPLAY_PROBS = {"full": 0.44, "good": 0.44, "short": 0.06, "bouncer": 0.06}
+MIDDLE_PROBS    = {"good": 0.55, "short": 0.25, "full": 0.10, "bouncer": 0.10}
+DEATH_PROBS     = {"full": 0.30, "good": 0.25, "short": 0.25, "bouncer": 0.20}
+
+POWERPLAY_MAX_SWING_LEVEL = 3
+MIDDLE_MAX_SWING_LEVEL    = 2
+DEATH_MAX_SWING_LEVEL     = 1
+
+POWERPLAY_NO_SWING_CHANCE = 0.05
+MIDDLE_NO_SWING_CHANCE    = 0.30
+DEATH_NO_SWING_CHANCE     = 0.25
+
+
+# =====================================================================
+#  ADAPTIVE SCENARIO SETTINGS
+# =====================================================================
+# During a scenario over, instead of ALWAYS picking deliveries purely
+# from the phase's fixed probabilities (e.g. powerplay = mostly full/
+# good), the system can boost the chance of picking whichever length
+# type the batsman has recently struggled with the most - similar to
+# how a real bowler would target a batsman's known weakness, even if
+# it isn't the "typical" ball for that phase.
+ADAPTIVE_SCENARIO_ENABLED = True
+
+# A delivery type needs at least this many recorded shots before its
+# weakness score is trusted. Below this, we don't have enough data to
+# know if poor performance was a real weakness or just chance, so no
+# adaptation is applied for that type yet.
+MIN_SAMPLES_FOR_ADAPTATION = 3
+
+# How strongly weakness influences ball selection. 0 = no effect
+# (pure phase probabilities, same as before). Higher values push the
+# selection more aggressively toward the batsman's weak areas.
+WEAKNESS_BOOST_FACTOR = 2.0
+
+
+# ---- Per-type performance tracking (feeds compute_weakness) ----
+
+# Per-delivery-type performance, used to detect which length type the
+# batsman is actually struggling with (e.g. head falling specifically on
+# short balls). Separate from the aggregate `stats` dict above, which
+# doesn't know which delivery type each ball was.
+stats_by_type = {
+    length_type: {"move_good": 0, "move_bad": 0, "head_good": 0, "head_bad": 0}
+    for length_type in ("full", "good", "short", "bouncer")
+}
+
+# Tracks the length TYPE (e.g. "short") of whatever ball is about to be/
+# was just bowled, so that when shot-analysis feedback comes in after the
+# beam breaks, we know which type to attribute that feedback to.
+last_delivery_type = {"type": "good"}
+
+def compute_weakness(length_type):
+    """
+    Returns a weakness score from 0.0 (no problem) to 1.0 (consistently
+    bad) for the given delivery type, based on the movement and head
+    stability checks recorded so far for that specific type.
+
+    Returns 0.0 (treated as "no adaptation") if there isn't enough data
+    yet (MIN_SAMPLES_FOR_ADAPTATION) to trust the score.
+    """
+    s = stats_by_type[length_type]
+    total_checks = s["move_good"] + s["move_bad"] + s["head_good"] + s["head_bad"]
+    total_balls = max(s["move_good"] + s["move_bad"],
+                       s["head_good"] + s["head_bad"])
+
+    if total_balls < MIN_SAMPLES_FOR_ADAPTATION:
+        return 0.0
+
+    bad = s["move_bad"] + s["head_bad"]
+    good = s["move_good"] + s["head_good"]
+    if bad + good == 0:
+        return 0.0
+
+    return bad / (bad + good)
+
+def adaptive_pick_length_type(probs):
+    """
+    Same job as pick_length_type(), but adjusts the phase's base
+    probabilities to favor whichever delivery type the batsman has
+    shown the most weakness in - similar to how a real bowler would
+    target a known weakness even if it isn't the "typical" ball for
+    this phase of the match.
+
+    If ADAPTIVE_SCENARIO_ENABLED is False, or no type has enough data
+    yet, this behaves identically to the original fixed-probability
+    pick_length_type().
+    """
+    if not ADAPTIVE_SCENARIO_ENABLED:
+        return pick_length_type(probs)
+
+    types = list(probs.keys())
+    base_weights = list(probs.values())
+
+    adjusted_weights = []
+    for length_type, base_weight in zip(types, base_weights):
+        weakness = compute_weakness(length_type)
+        # A weakness of 0 leaves the base weight unchanged. A weakness
+        # of 1.0 (consistently struggling) multiplies the weight by
+        # (1 + WEAKNESS_BOOST_FACTOR), making that type more likely to
+        # be selected than the phase's normal probability would allow.
+        boosted = base_weight * (1 + WEAKNESS_BOOST_FACTOR * weakness)
+        adjusted_weights.append(boosted)
+
+    chosen = random.choices(types, weights=adjusted_weights, k=1)[0]
+    return chosen
+
+def pick_length_type(probs):
+    types = list(probs.keys())
+    weights = list(probs.values())
+    return random.choices(types, weights=weights, k=1)[0]
+
+def pick_swing(max_level, no_swing_chance):
+    if random.random() < no_swing_chance:
+        return SWING_CENTER, "no swing"
+    direction = random.choice(["inswing", "outswing"])
+    level = random.randint(1, max_level)
+    return SWING_PRESETS[(direction, level)], f"{direction} {level}"
+
+def return_to_original_position(scenario_name):
+    """
+    After a scenario over finishes: speak that it's done and just move
+    the actuators straight back to the position from before the scenario
+    started. No yes/no question - always auto-returns.
+    """
+    prev_length = last_delivery["length_in"]
+    prev_swing = last_delivery["swing_in"]
+
+    speak(f"{scenario_name} done. Returning to original position.")
+    move_both(prev_length, prev_swing)
+    # (pause happens once, uniformly, wherever this whole command finishes)
+
+def wait_for_beam_break():
+    """
+    Block here until the break-beam actually fires (a real ball passes
+    through). Used during scenarios so each delivery only advances to
+    the next once the previous ball has genuinely been bowled.
+    """
+    ball_event["broken"] = False   # clear any stale trigger before waiting
+    while True:
+        if ball_event["broken"]:
+            ball_event["broken"] = False
+            return
+        cap.read()   # keep camera buffer fresh while waiting
+        time.sleep(PAUSE_POLL_INTERVAL)
+
+def bowl_over(scenario_name, probs, max_swing_level, no_swing_chance):
+    prev_length = last_delivery["length_in"]
+    prev_swing = last_delivery["swing_in"]
+
+    print(f"\n=== {scenario_name.upper()} OVER ({BALLS_PER_OVER} balls) ===")
+    for ball in range(1, BALLS_PER_OVER + 1):
+        length_type = adaptive_pick_length_type(probs)
+        last_delivery_type["type"] = length_type   # so shot feedback can be
+                                                     # attributed to this type
+        base_length = LENGTH_TYPE_INCHES[length_type]
+        swing_target, swing_desc = pick_swing(max_swing_level, no_swing_chance)
+        print(f"\nBall {ball}: {length_type} ball, {swing_desc}")
+        bowl_delivery(base_length, swing_target)
+        stats["balls_played"] += 1
+
+        print(f"  Waiting for ball {ball} to be bowled (beam break)...")
+        wait_for_beam_break()
+        print(f"  Ball {ball} detected - moving on.")
+    print("=== Over complete ===\n")
+
+    # Restore "where we left off" reference to the position BEFORE this
+    # scenario started (not the last ball bowled within the scenario).
+    last_delivery["length_in"] = prev_length
+    last_delivery["swing_in"] = prev_swing
+
+    return_to_original_position(scenario_name)
+
+def handle_scenario(t):
+    if "powerplay" in t or "power play" in t:
+        bowl_over("powerplay", POWERPLAY_PROBS,
+                  POWERPLAY_MAX_SWING_LEVEL, POWERPLAY_NO_SWING_CHANCE)
+        return True
+    if "middle" in t:
+        bowl_over("middle overs", MIDDLE_PROBS,
+                  MIDDLE_MAX_SWING_LEVEL, MIDDLE_NO_SWING_CHANCE)
+        return True
+    if "death" in t:
+        bowl_over("death over", DEATH_PROBS,
+                  DEATH_MAX_SWING_LEVEL, DEATH_NO_SWING_CHANCE)
+        return True
+    return False
+
+import contextlib
+
+
+# ---- Where the per-type stats get recorded (inside analyze_did_they_move / analyze_head_stillness) ----
+# Move check (after computing "moved"):
+#     current_type = last_delivery_type["type"]
+#     if moved:
+#         stats["move_good"] += 1
+#         stats_by_type[current_type]["move_good"] += 1
+#         speak("You are doing a good job moving your body towards the ball!")
+#     else:
+#         stats["move_bad"] += 1
+#         stats_by_type[current_type]["move_bad"] += 1
+#         speak("Come on, try to move your body towards the ball")
+# Head check (after computing "ratio"):
+#     current_type = last_delivery_type["type"]
+#     if ratio < HEAD_STILL_MIN or ratio > HEAD_STILL_MAX:
+#         stats["head_bad"] += 1
+#         stats_by_type[current_type]["head_bad"] += 1
+#         speak("Your head is falling while playing the shot! Keep your head steady!")
+#     else:
+#         stats["head_good"] += 1
+#         stats_by_type[current_type]["head_good"] += 1
+#         speak("You have a good, stable head position while hitting the ball!")
